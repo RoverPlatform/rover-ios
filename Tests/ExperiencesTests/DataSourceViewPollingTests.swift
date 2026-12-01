@@ -143,16 +143,76 @@ final class DataSourceViewPollingTests: XCTestCase {
         XCTAssertEqual(PollingStubProtocol.stoppedBeforeResponseCount, 0)
     }
 
+    func testAppearingFetchesWhenTheOnlyChildIsACollection() async throws {
+        // A Collection renders no views until the data source has data, so nothing appears to start
+        // the first fetch from.
+        show(
+            makeDataSource(
+                pollInterval: nil,
+                children: [
+                    RoverExperiences.Collection(
+                        name: "Items",
+                        children: [RoverExperiences.Spacer(name: "Spacer")],
+                        keyPath: "data.items"
+                    )
+                ]
+            )
+        )
+
+        try await waitForRequests(atLeast: 1, within: 5)
+    }
+
+    func testPollsAreSkippedWhileOffScreenAndResumeWhenBack() async throws {
+        var isOnScreen = true
+        let loop = DataSourceLoop()
+        run(loop, pollInterval: 1) { isOnScreen }
+
+        try await waitForRequests(atLeast: 1, within: 5)
+        isOnScreen = false
+        let atHide = PollingStubProtocol.requestCount
+
+        try await Task.sleep(for: .seconds(2.5))
+        XCTAssertEqual(PollingStubProtocol.requestCount, atHide)
+
+        isOnScreen = true
+        try await waitForRequests(atLeast: atHide + 1, within: 2)
+        withExtendedLifetime(loop) {}
+    }
+
+    func testFirstFetchRunsEvenWhenOffScreen() async throws {
+        // A screen can build its content before it is in a window, and the first fetch is the only
+        // one a data source without a poll interval makes, so it must not wait for the screen.
+        let loop = DataSourceLoop()
+        run(loop, pollInterval: 1) { false }
+
+        try await waitForRequests(atLeast: 1, within: 5)
+        try await Task.sleep(for: .seconds(2.5))
+
+        XCTAssertEqual(PollingStubProtocol.requestCount, 1)
+        withExtendedLifetime(loop) {}
+    }
+
     // MARK: - Hosting
+
+    private func run(_ loop: DataSourceLoop, pollInterval: Int?, isOnScreen: @escaping @MainActor () -> Bool) {
+        loop.run(
+            FetchKey(request: URLRequest(url: URL(string: "https://\(pollingHost)/scores")!), generation: 0),
+            authContext: makeExperienceManager().authContext,
+            authorizers: [],
+            pollInterval: pollInterval,
+            isOnScreen: isOnScreen
+        )
+    }
 
     private func makeDataSource(
         pollInterval: Int?,
         httpMethod: RoverExperiences.DataSource.HTTPMethod = .get,
-        httpBody: String? = nil
+        httpBody: String? = nil,
+        children: [Node] = [RoverExperiences.Spacer(name: "Spacer")]
     ) -> RoverExperiences.DataSource {
         RoverExperiences.DataSource(
             name: "Polling data source",
-            children: [RoverExperiences.Spacer(name: "Spacer")],
+            children: children,
             url: "https://\(pollingHost)/scores",
             httpMethod: httpMethod,
             httpBody: httpBody,

@@ -13,6 +13,8 @@
 // IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+import Combine
+import RoverData
 import RoverFoundation
 import SwiftUI
 
@@ -33,30 +35,36 @@ struct DataSourceView: View {
     @Environment(\.deviceContext) private var deviceContext
     @Environment(\.authorizers) private var authorizers
     @Environment(\.experienceManager) private var experienceManager
-
-    // Fetched data
-    @State private var fetchedData: Any??
-
-    // What `fetchedData` was fetched for, so reappearing waits for the next poll instead of refetching.
-    @State private var fetchedKey: FetchKey?
+    @Environment(\.screenViewController) private var screenViewController
 
     // Bumped by pull to refresh, which restarts the fetch loop.
     @State private var refreshGeneration = 0
 
+    @StateObject private var loop = DataSourceLoop()
+
     var body: some View {
         let key = fetchKey
+        // Not `.task(id:)`: it runs only once a view appears, and while loading the children can
+        // render no views at all (a Collection with no data yet), so the first fetch never started.
+        // `onReceive` subscribes whether or not there is anything to show.
         content
             .onReceive(dataSource.objectWillChange) {
                 refreshGeneration += 1
             }
-            .task(id: key) {
-                await poll(key)
+            .onReceive(Just(key)) { [screenViewController] key in
+                loop.run(
+                    key,
+                    authContext: experienceManager!.authContext,
+                    authorizers: authorizers,
+                    pollInterval: dataSource.pollInterval,
+                    isOnScreen: { Self.isOnScreen(screenViewController) }
+                )
             }
     }
 
     @ViewBuilder
     private var content: some View {
-        if let fetchedData = fetchedData {
+        if let fetchedData = loop.fetchedData {
             ForEach(layers) {
                 LayerView(layer: $0)
             }
@@ -103,58 +111,6 @@ struct DataSourceView: View {
         return FetchKey(request: request, generation: refreshGeneration)
     }
 
-    /// Fetches, then refetches every `pollInterval` seconds until SwiftUI cancels the task.
-    ///
-    /// Each poll waits for the previous fetch to finish, so fetches never overlap.
-    @MainActor
-    private func poll(_ key: FetchKey?) async {
-        guard let key else {
-            return
-        }
-
-        if fetchedKey != key {
-            await fetch(key)
-        }
-
-        guard let pollInterval = dataSource.pollInterval else {
-            return
-        }
-
-        // At least a second, so a zero or negative interval cannot refetch a failing endpoint
-        // back to back.
-        let interval = max(pollInterval, 1)
-
-        while (try? await Task.sleep(for: .seconds(interval))) != nil {
-            await fetch(key)
-        }
-    }
-
-    /// Checks for cancellation between stages, so a view that has gone or changed request does not
-    /// go on to run authorizers or send a request it no longer wants.
-    @MainActor
-    private func fetch(_ key: FetchKey) async {
-        guard !Task.isCancelled else {
-            return
-        }
-
-        var request = await experienceManager!.authContext.authenticateRequest(request: key.request)
-        guard !Task.isCancelled else {
-            return
-        }
-
-        await authorizers.authorize(&request)
-        guard !Task.isCancelled else {
-            return
-        }
-
-        guard case .success(let fetchedData) = await URLSession.shared.fetchJSON(for: request), !Task.isCancelled else {
-            return
-        }
-
-        self.fetchedData = fetchedData
-        self.fetchedKey = key
-    }
-
     private var layers: [Layer] {
         dataSource.children.compactMap { $0 as? Layer }
     }
@@ -166,9 +122,20 @@ struct DataSourceView: View {
         }
         .redacted(reason: .placeholder)
     }
+
+    /// UIKit takes a screen in an unselected tab, or covered by a push, out of the window. A sheet
+    /// over it or the app in the background does not, so those keep polling. A data source with no
+    /// screen, outside an Experience, counts as on screen.
+    private static func isOnScreen(_ holder: ScreenViewControllerHolder?) -> Bool {
+        guard let holder else {
+            return true
+        }
+
+        return holder.screenViewController?.viewIfLoaded?.window != nil
+    }
 }
 
-private struct FetchKey: Equatable {
+struct FetchKey: Equatable {
     var request: URLRequest
     var generation: Int
 
@@ -177,5 +144,114 @@ private struct FetchKey: Equatable {
     static func == (lhs: FetchKey, rhs: FetchKey) -> Bool {
         lhs.request == rhs.request && lhs.request.httpBody == rhs.request.httpBody
             && lhs.generation == rhs.generation
+    }
+}
+
+/// Runs one fetch loop per key, on the main actor, restarting it only when the key changes.
+///
+/// The loop holds this object only while storing a result, never during a fetch or a sleep, so a
+/// view that leaves the hierarchy releases it and `deinit` cancels the loop, a request in flight
+/// included.
+///
+/// Polls are skipped while `isOnScreen` is false, checked at each tick rather than on disappear,
+/// since a data source showing nothing has no view to disappear. The first fetch always runs.
+@MainActor
+final class DataSourceLoop: ObservableObject {
+    @Published private(set) var fetchedData: Any??
+
+    private var key: FetchKey?
+    private var task: Task<Void, Never>?
+
+    /// Fetches, then refetches every `pollInterval` seconds. Each poll waits for the previous fetch
+    /// to finish, so fetches never overlap.
+    func run(
+        _ key: FetchKey?,
+        authContext: AuthenticationContext,
+        authorizers: Authorizers,
+        pollInterval: Int?,
+        isOnScreen: @escaping @MainActor () -> Bool
+    ) {
+        guard task == nil || key != self.key else {
+            return
+        }
+
+        task?.cancel()
+        self.key = key
+        guard let key else {
+            task = nil
+            return
+        }
+
+        task = Task { [weak self] in
+            repeat {
+                // Fetched into a local, not as `self?.store(await ...)`, which would hold `self`
+                // for the whole request.
+                let fetched = await Self.fetch(key, authContext: authContext, authorizers: authorizers)
+                self?.store(fetched)
+            } while await Self.waitForNextPoll(pollInterval, isOnScreen: isOnScreen) && self != nil
+        }
+    }
+
+    private func store(_ fetched: Fetched?) {
+        guard let fetched, !Task.isCancelled else {
+            return
+        }
+
+        fetchedData = fetched.value
+    }
+
+    /// Waits a whole interval, and more while off screen, so a screen that comes back fetches at the
+    /// next tick, up to one interval later. Returns false when the data source does not poll, or the
+    /// loop was cancelled while waiting.
+    private static func waitForNextPoll(_ pollInterval: Int?, isOnScreen: () -> Bool) async -> Bool {
+        guard let pollInterval else {
+            return false
+        }
+
+        repeat {
+            // At least a second, so a zero or negative interval cannot refetch a failing endpoint
+            // back to back.
+            guard (try? await Task.sleep(for: .seconds(max(pollInterval, 1)))) != nil else {
+                return false
+            }
+        } while !isOnScreen()
+
+        return true
+    }
+
+    private struct Fetched {
+        var value: Any?
+    }
+
+    /// Checks for cancellation between stages, so a view that has gone or changed request does not
+    /// go on to run authorizers or send a request it no longer wants.
+    private static func fetch(
+        _ key: FetchKey,
+        authContext: AuthenticationContext,
+        authorizers: Authorizers
+    ) async -> Fetched? {
+        guard !Task.isCancelled else {
+            return nil
+        }
+
+        var request = await authContext.authenticateRequest(request: key.request)
+        guard !Task.isCancelled else {
+            return nil
+        }
+
+        await authorizers.authorize(&request)
+        guard !Task.isCancelled else {
+            return nil
+        }
+
+        guard case .success(let value) = await URLSession.shared.fetchJSON(for: request) else {
+            return nil
+        }
+
+        return Fetched(value: value)
+    }
+
+    deinit {
+        task?.cancel()
     }
 }

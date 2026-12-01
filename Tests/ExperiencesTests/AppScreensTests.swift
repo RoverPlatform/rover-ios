@@ -17,6 +17,7 @@ import UIKit
 import WebKit
 import XCTest
 
+@testable import RoverData
 @testable import RoverExperiences
 
 @MainActor
@@ -1351,6 +1352,30 @@ final class AppScreensTests: XCTestCase {
         assertSameColor(webView.backgroundColor, .systemBackground, traits: traits)
         assertSameColor(webView.scrollView.backgroundColor, .systemBackground, traits: traits)
         assertSameColor(webView.underPageBackgroundColor, .systemBackground, traits: traits)
+    }
+
+    /// The App Screens web view opts out of WebKit's link previews and their Open, Copy and Share
+    /// menu, so a long press on a link shows neither.
+    func testMakeWebViewDisablesLinkPreviews() throws {
+        let configSuiteName = "io.rover.test.appscreens.makeWebView.contextMenu"
+        defer { UserDefaults(suiteName: configSuiteName)?.removePersistentDomain(forName: configSuiteName) }
+        let httpClient = HTTPClient(
+            accountToken: "test-token",
+            endpoint: try XCTUnwrap(URL(string: "https://testbench.rover.io")),
+            engageEndpoint: try XCTUnwrap(URL(string: "https://engage.rover.io")),
+            session: .shared,
+            authContext: AuthenticationContext(userDefaults: UserDefaults())
+        )
+        let navigator = AppScreensDriver(
+            httpClient: httpClient,
+            configManager: ConfigManager(userDefaults: try XCTUnwrap(UserDefaults(suiteName: configSuiteName))),
+            associatedDomains: ["testbench.rover.io"],
+            eventQueue: nil
+        )
+
+        let webView = navigator.makeWebView(screenBackground: .systemBackground)
+
+        XCTAssertFalse(webView.allowsLinkPreview)
     }
 
 }

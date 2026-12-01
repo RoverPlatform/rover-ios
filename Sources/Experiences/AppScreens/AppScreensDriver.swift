@@ -2002,6 +2002,11 @@ final class AppScreensDriver: NSObject {
         // the page's `env()` padding), pushing content too far down.
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.navigationDelegate = navigationDelegate
+        // An App Screen looks like a native screen, so a long press on a link shows no
+        // WebKit link preview or Open, Copy and Share menu. This flag is what removes the
+        // menu: on iOS 27.2 WebKit still shows its default menu when a UI delegate answers
+        // `contextMenuConfigurationForElement` with `nil`.
+        webView.allowsLinkPreview = false
         #if DEBUG
             webView.isInspectable = true
         #endif

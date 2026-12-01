@@ -27,6 +27,10 @@ import WebKit
 /// The web view is optional: a host vended without one renders only the skeleton
 /// (used before a session's web view is attached); a host with a web view drives
 /// `reveal()` once the runtime reports content has painted.
+///
+/// The host writes its safe area insets into the page's `--rover-safe-area-inset-*`
+/// properties, and the placeholder stays opaque until the page has painted a frame
+/// with them, so content never appears unpadded and then drops into place.
 @MainActor
 final class AppScreensPageViewController: UIViewController {
     /// How long a screen may show plain background before the skeleton shimmer
@@ -44,6 +48,17 @@ final class AppScreensPageViewController: UIViewController {
     private var skeletonGraceWorkItem: DispatchWorkItem?
 
     private var didReveal = false
+    /// `reveal()` arrived before the view was in a window, where the page cannot paint.
+    private var revealsWhenInWindow = false
+    /// The skeleton is up and waiting for the page to paint with its insets.
+    private var awaitsPaint = false
+    /// Bumped by each reveal attempt and each navigation start, so a wait or timeout
+    /// started for a replaced document can no longer finish the reveal.
+    private var paintAttempt = 0
+    private var revealTimeoutWorkItem: DispatchWorkItem?
+    private var loadingObservation: NSKeyValueObservation?
+    /// The longest `reveal()` waits for the page to paint before fading anyway.
+    var revealPaintTimeout: TimeInterval = 3
     private var failureView: UIView?
 
     /// Invoked every time this screen becomes visible (its `viewDidAppear`). The
@@ -104,6 +119,18 @@ final class AppScreensPageViewController: UIViewController {
                 webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
                 webView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
             ])
+            // A new document (a recovery, or a reload after a template-hash mismatch)
+            // starts without the inset properties.
+            loadingObservation = webView.observe(\.isLoading) { [weak self] webView, _ in
+                let isLoading = webView.isLoading
+                MainActor.assumeIsolated {
+                    if isLoading {
+                        self?.navigationStartedLoading()
+                    } else {
+                        self?.navigationStoppedLoading()
+                    }
+                }
+            }
         }
 
         guard showsSkeleton else {
@@ -111,9 +138,9 @@ final class AppScreensPageViewController: UIViewController {
         }
 
         skeletonView.translatesAutoresizingMaskIntoConstraints = false
-        // Grace period: the placeholder is the plain screen background at first;
-        // the shimmer fades in only if content hasn't revealed in time.
-        skeletonView.alpha = 0
+        // Opaque from the start, so frames the page paints before it has its insets
+        // are never seen; only the shimmer waits for the grace period.
+        skeletonView.showsShimmer = false
         view.addSubview(skeletonView)
         NSLayoutConstraint.activate([
             skeletonView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -122,6 +149,15 @@ final class AppScreensPageViewController: UIViewController {
             skeletonView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
         scheduleSkeletonGrace()
+    }
+
+    override func viewIsAppearing(_ animated: Bool) {
+        super.viewIsAppearing(animated)
+        guard revealsWhenInWindow else {
+            return
+        }
+        revealsWhenInWindow = false
+        reveal()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -138,26 +174,148 @@ final class AppScreensPageViewController: UIViewController {
         isVisible = false
     }
 
-    /// Fades the skeleton shimmer in after the grace period, unless content
-    /// revealed first.
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        pushSafeAreaInsets()
+    }
+
+    /// WebKit hands the page `env(safe-area-inset-*)` only after its first layout. The
+    /// `{% screen %}` root pads with `max(env(safe-area-inset-*),
+    /// var(--rover-safe-area-inset-*, 0px))`, so writing the native insets into those
+    /// properties puts the content in place before the first revealed paint.
+    private func pushSafeAreaInsets() {
+        guard let webView, isViewLoaded else {
+            return
+        }
+        Self.writeSafeAreaInsets(view.safeAreaInsets, to: webView)
+    }
+
+    private static let safeAreaInsetsScript = """
+        for (const [edge, value] of Object.entries(insets)) {
+            document.documentElement.style.setProperty(`--rover-safe-area-inset-${edge}`, `${value}px`);
+        }
+        """
+
+    /// Two frames, because the first callback runs before the frame it belongs to paints.
+    private static let nextPaintScript =
+        "await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));"
+
+    /// With `thenAwaitPaint`, `completion` runs once a frame with the insets has painted.
+    static func writeSafeAreaInsets(
+        _ insets: UIEdgeInsets,
+        to webView: WKWebView,
+        thenAwaitPaint: Bool = false,
+        completion: (@MainActor @Sendable (Result<Any, Error>) -> Void)? = nil
+    ) {
+        let edges: [String: Double] = [
+            "top": insets.top, "right": insets.right, "bottom": insets.bottom, "left": insets.left
+        ]
+        webView.callAsyncJavaScript(
+            thenAwaitPaint ? safeAreaInsetsScript + "\n" + nextPaintScript : safeAreaInsetsScript,
+            arguments: ["insets": edges],
+            in: nil,
+            in: .defaultClient,
+            completionHandler: completion
+        )
+    }
+
+    /// Fades the skeleton shimmer in after the grace period, unless the skeleton has
+    /// started to fade (`fadeOutSkeleton()` cancels it). A reveal can wait seconds for
+    /// the page to paint, and without the shimmer that wait is a blank background.
     private func scheduleSkeletonGrace() {
         skeletonGraceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.didReveal else {
+            guard let self else {
                 return
             }
-            UIView.animate(withDuration: 0.15) { self.skeletonView.alpha = 1 }
+            UIView.animate(withDuration: 0.15) { self.skeletonView.showsShimmer = true }
         }
         skeletonGraceWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.skeletonGraceInterval, execute: work)
     }
 
     /// Crossfades the placeholder away, revealing the rendered content. Idempotent.
+    ///
+    /// The runtime reports `loaded` before WebKit has painted the page with its insets,
+    /// and the morph that follows can stall painting for over a second, so fading at
+    /// once uncovers a stale frame. The fade waits until a frame with the insets has
+    /// painted, with `revealPaintTimeout` for a page that never paints. A page in no
+    /// window cannot paint, so the reveal waits for the view to join one.
     func reveal() {
         guard showsSkeleton, !didReveal else {
             return
         }
+        guard isViewLoaded, view.window != nil else {
+            revealsWhenInWindow = true
+            return
+        }
         didReveal = true
+        awaitPaintThenFade()
+    }
+
+    /// A new document starts its own attempt, so the old one's wait or timeout cannot
+    /// reveal it, and its own timeout bounds the load: `isLoading` stays true until
+    /// every subresource has arrived.
+    private func navigationStartedLoading() {
+        guard awaitsPaint else {
+            return
+        }
+        startPaintAttempt()
+    }
+
+    private func navigationStoppedLoading() {
+        guard awaitsPaint, let webView else {
+            pushSafeAreaInsets()
+            return
+        }
+        awaitPaint(attempt: paintAttempt, in: webView)
+    }
+
+    private func awaitPaintThenFade() {
+        guard let webView else {
+            fadeOutSkeleton()
+            return
+        }
+        awaitsPaint = true
+        awaitPaint(attempt: startPaintAttempt(), in: webView)
+    }
+
+    /// Supersedes any earlier attempt and arms this one's timeout.
+    @discardableResult
+    private func startPaintAttempt() -> Int {
+        paintAttempt += 1
+        let attempt = paintAttempt
+        revealTimeoutWorkItem?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.finishReveal(attempt: attempt)
+        }
+        revealTimeoutWorkItem = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + revealPaintTimeout, execute: timeout)
+        return attempt
+    }
+
+    private func awaitPaint(attempt: Int, in webView: WKWebView) {
+        Self.writeSafeAreaInsets(view.safeAreaInsets, to: webView, thenAwaitPaint: true) { [weak self] result in
+            // A failed script, as when the web content process dies, is left to the
+            // timeout, which still fades the placeholder.
+            guard case .success = result else {
+                return
+            }
+            self?.finishReveal(attempt: attempt)
+        }
+    }
+
+    private func finishReveal(attempt: Int) {
+        guard awaitsPaint, attempt == paintAttempt else {
+            return
+        }
+        awaitsPaint = false
+        revealTimeoutWorkItem?.cancel()
+        revealTimeoutWorkItem = nil
+        fadeOutSkeleton()
+    }
+
+    private func fadeOutSkeleton() {
         skeletonGraceWorkItem?.cancel()
         skeletonGraceWorkItem = nil
         UIView.animate(
@@ -249,13 +407,29 @@ extension UIColor {
 /// A lightweight shimmering placeholder shown while a screen loads and hydrates.
 final class AppScreenSkeletonView: UIView {
     private let gradientLayer = CAGradientLayer()
+    private let shimmerView = UIView()
     private var blocks: [UIView] = []
     private let blockColor: UIColor
+
+    /// The blocks and their shimmer, which fade on their own so the background
+    /// stays opaque. Set it inside `UIView.animate` to fade.
+    var showsShimmer: Bool {
+        get { shimmerView.alpha > 0 }
+        set { shimmerView.alpha = newValue ? 1 : 0 }
+    }
 
     init(placeholderBackground: UIColor) {
         blockColor = placeholderBackground.contrastingForeground
         super.init(frame: .zero)
         backgroundColor = placeholderBackground
+        shimmerView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(shimmerView)
+        NSLayoutConstraint.activate([
+            shimmerView.topAnchor.constraint(equalTo: topAnchor),
+            shimmerView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            shimmerView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            shimmerView.trailingAnchor.constraint(equalTo: trailingAnchor)
+        ])
         buildPlaceholderBlocks()
     }
 
@@ -266,7 +440,7 @@ final class AppScreenSkeletonView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        gradientLayer.frame = bounds
+        gradientLayer.frame = shimmerView.bounds
     }
 
     override func didMoveToWindow() {
@@ -281,7 +455,7 @@ final class AppScreenSkeletonView: UIView {
     private func buildPlaceholderBlocks() {
         // A header block plus a stack of row-shaped blocks approximating the list layout.
         let header = makeBlock(cornerRadius: 12)
-        addSubview(header)
+        shimmerView.addSubview(header)
         header.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: 24),
@@ -294,7 +468,7 @@ final class AppScreenSkeletonView: UIView {
         var previous: UIView = header
         for _ in 0..<6 {
             let row = makeBlock(cornerRadius: 16)
-            addSubview(row)
+            shimmerView.addSubview(row)
             row.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
                 row.topAnchor.constraint(equalTo: previous.bottomAnchor, constant: 16),
@@ -313,7 +487,7 @@ final class AppScreenSkeletonView: UIView {
         ]
         gradientLayer.startPoint = CGPoint(x: 0, y: 0.5)
         gradientLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        layer.addSublayer(gradientLayer)
+        shimmerView.layer.addSublayer(gradientLayer)
     }
 
     private func makeBlock(cornerRadius: CGFloat) -> UIView {

@@ -284,6 +284,9 @@ struct WebViewContainer: UIViewRepresentable {
         //     webView.isInspectable = true
         // }
         webView.navigationDelegate = context.coordinator
+        // No WebKit link preview or Open, Copy and Share menu on a long press, as in an
+        // App Screen (`AppScreensDriver.makeWebView`).
+        webView.allowsLinkPreview = false
 
         // Prevent white flash during initial load
         webView.isOpaque = false

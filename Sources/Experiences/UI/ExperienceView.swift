@@ -32,6 +32,7 @@ public struct ExperienceView: View {
     let url: URL
     @Binding var path: NavigationPath
     let isPresentedModally: Bool
+    let screenDestinationHost: ScreenDestinationHost?
 
     /// Creates an experience view for the given URL.
     ///
@@ -49,6 +50,17 @@ public struct ExperienceView: View {
         self._state = StateObject(wrappedValue: ExperienceViewState())
         self._path = path
         self.isPresentedModally = isPresentedModally
+        self.screenDestinationHost = nil
+    }
+
+    /// Creates an experience view whose screen pushes are registered on the stack that owns
+    /// `path`, via ``View/experienceScreenDestinations(_:)``.
+    package init(url: URL, path: Binding<NavigationPath>, destinations: ScreenDestinationHost) {
+        self.url = url
+        self._state = StateObject(wrappedValue: ExperienceViewState())
+        self._path = path
+        self.isPresentedModally = false
+        self.screenDestinationHost = destinations
     }
 
     /// Deprecated. `ExperienceView` no longer renders App Screens, so
@@ -95,7 +107,8 @@ public struct ExperienceView: View {
                     urlParameters: experienceState.urlParameters,
                     userInfo: experienceState.userInfo,
                     authorizers: experienceState.authorizers,
-                    path: $path
+                    path: $path,
+                    screenDestinationHost: screenDestinationHost
                 )
             }
         }

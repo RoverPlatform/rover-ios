@@ -34,6 +34,7 @@ struct RenderExperienceView: View {
     var userInfo: [String: Any]
     var authorizers: Authorizers
     @Binding var path: NavigationPath
+    let screenDestinationHost: ScreenDestinationHost?
 
     @StateObject private var fontLoader: FontLoader
     @StateObject private var carouselState: CarouselState
@@ -43,13 +44,15 @@ struct RenderExperienceView: View {
         urlParameters: [String: String],
         userInfo: [String: Any],
         authorizers: Authorizers,
-        path: Binding<NavigationPath>
+        path: Binding<NavigationPath>,
+        screenDestinationHost: ScreenDestinationHost? = nil
     ) {
         self.experience = experience
         self.urlParameters = urlParameters
         self.userInfo = userInfo
         self.authorizers = authorizers
         self._path = path
+        self.screenDestinationHost = screenDestinationHost
         let carouselState = CarouselState(experienceUrl: experience.sourceUrl?.absoluteString)
         self._carouselState = StateObject(wrappedValue: carouselState)
         self._fontLoader = StateObject(wrappedValue: FontLoader(experience: experience))
@@ -73,11 +76,10 @@ struct RenderExperienceView: View {
                 SwiftUI.Text("Unable to find screen")
             }
         }
-        .navigationDestination(for: ScreenDestination.self) { destination in
-            ScreenView(
+        .modifier(
+            ScreenDestinations(
+                host: screenDestinationHost,
                 experience: experience,
-                screen: destination.screen,
-                data: destination.data,
                 urlParameters: urlParameters,
                 userInfo: userInfo,
                 authorizers: authorizers,
@@ -85,7 +87,7 @@ struct RenderExperienceView: View {
                 experienceManager: experienceManager,
                 path: $path
             )
-        }
+        )
         .onAppear {
             experienceManager.observeScreenViews()
         }
@@ -102,6 +104,46 @@ struct RenderExperienceView: View {
             return nil
         }
         return initialScreen
+    }
+}
+
+private struct ScreenDestinations: ViewModifier {
+    let host: ScreenDestinationHost?
+    let experience: ExperienceModel
+    let urlParameters: [String: String]
+    let userInfo: [String: Any]
+    let authorizers: Authorizers
+    let carouselState: CarouselState
+    let experienceManager: ExperienceManager
+    @Binding var path: NavigationPath
+
+    func body(content: Content) -> some View {
+        if let host {
+            let _ = host.attach(
+                experience: experience,
+                urlParameters: urlParameters,
+                userInfo: userInfo,
+                authorizers: authorizers,
+                carouselState: carouselState,
+                experienceManager: experienceManager,
+                path: $path
+            )
+            content
+        } else {
+            content.navigationDestination(for: ScreenDestination.self) { destination in
+                ScreenView(
+                    experience: experience,
+                    screen: destination.screen,
+                    data: destination.data,
+                    urlParameters: urlParameters,
+                    userInfo: userInfo,
+                    authorizers: authorizers,
+                    carouselState: carouselState,
+                    experienceManager: experienceManager,
+                    path: $path
+                )
+            }
+        }
     }
 }
 

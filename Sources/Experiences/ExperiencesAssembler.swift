@@ -101,11 +101,17 @@ public struct ExperiencesAssembler: Assembler {
 
         container.register(UIViewController.self, name: "experience", scope: .transient) { (resolver, url: URL) in
             let viewController = ExperienceViewController()
-            // Deep-link / notification presentations are full-screen and owned by
-            // `PresentViewAction`, which presents this controller modally. Declare it
-            // dismissable so the App Screens root host shows an xmark close item;
-            // dismissing this controller tears down that presentation, preserving
-            // today's behavior exactly.
+            // Deep-link / notification presentations are owned by `PresentViewAction`,
+            // which presents this controller modally. On iPadOS 18 and later the default
+            // style, `.automatic`, is a small centred card, so ask for a page sheet on
+            // iPad. iPhone's `.automatic` is already a page sheet. A
+            // caller can still set its own style before dispatching, as
+            // `InboxViewController` does with `.fullScreen`.
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                viewController.modalPresentationStyle = .pageSheet
+            }
+            // Declare it dismissable so the App Screens root host shows an xmark close
+            // item; dismissing this controller tears down that presentation.
             viewController.onDismissButtonPressed = { [weak viewController] in
                 viewController?.dismiss(animated: true)
             }

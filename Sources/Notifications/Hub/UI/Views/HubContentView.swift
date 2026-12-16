@@ -23,6 +23,7 @@ struct HubContentView: View {
     @ObservedObject var badge: RoverBadge
     @Environment(\.configSync) private var configSync
     @Environment(\.conversationSync) private var conversationSync
+    @State private var experienceScreens = ScreenDestinationHost()
 
     /// A dismissal closure threaded down from a modally-presented Hub; drives the
     /// leading close item on both home view branches, and is passed to the App
@@ -83,7 +84,7 @@ struct HubContentView: View {
                         }
                         .resetNavBarAppearance()
                     } else {
-                        ExperienceView(url: url, path: $coordinator.navigationPath)
+                        ExperienceView(url: url, path: $coordinator.navigationPath, destinations: experienceScreens)
                             // The experience rendered by ExperienceView may
                             // have its root screen configured without a navigation bar.
                             // In that case, ScreenView sets the navigation bar visibility
@@ -166,6 +167,7 @@ struct HubContentView: View {
                 ConversationDetailView(conversationID: destination.conversationID)
                     .resetNavBarAppearance(.systemScrolledBackground)
             }
+            .experienceScreenDestinations(experienceScreens)
         }
         .tint(coordinator.accentColor)
         .optionalColorScheme(coordinator.colorScheme)
